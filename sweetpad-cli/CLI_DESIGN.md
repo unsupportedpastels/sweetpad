@@ -4925,7 +4925,9 @@ Modern standalone simulator apps and the migrated corpus watch apps build on bot
 Runtime and device-signing checks remain unverified for the additional platforms.
 
 **Script phases use Bash.** The container image installs Bash as `/bin/sh`. On a host with
-another system shell, the packaged bubblewrap helper maps `/bin/sh` to Bash for the build. The host's shell configuration is unchanged. SDK C++ headers come from
+another system shell, the packaged bubblewrap helper maps `/bin/sh` to Bash for the build. The host's shell configuration is unchanged. Where the
+helper can't create a user namespace, the build warns and runs with the host's `/bin/sh`;
+`doctor` still reports the shell as a problem. SDK C++ headers come from
 its Xcode toolchain. `xcrun clang` translates Apple deployment flags into a Darwin target
 and selects the SDK linker when linking.
 

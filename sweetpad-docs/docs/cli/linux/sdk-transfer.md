@@ -120,7 +120,7 @@ The export includes SDKs, runtime libraries, test runners, and localized App Int
 
 ### Containers
 
-The current SweetPad image includes the pinned Linux Swift compiler and host packages. It uses Bash for `/bin/sh`, which lets Xcode shell-script phases use Bash syntax with Docker’s default capabilities. For a custom build image, install Bash and add `RUN ln -sf bash /bin/sh` to the Dockerfile. On native Linux hosts with a different `/bin/sh`, the packaged bubblewrap helper maps it to Bash during builds.
+The current SweetPad image includes the pinned Linux Swift compiler and host packages. It uses Bash for `/bin/sh`, which lets Xcode shell-script phases use Bash syntax with Docker’s default capabilities. For a custom build image, install Bash and add `RUN ln -sf bash /bin/sh` to the Dockerfile. On native Linux hosts with a different `/bin/sh`, the packaged bubblewrap helper maps it to Bash during builds. The helper needs unprivileged user namespaces. Where the system blocks them, the build prints a warning and scripts run in the system's `/bin/sh`, so ones with Bash syntax can fail.
 
 SweetPad reads Xcode’s cpio archives directly. It supplies the ZIP, file identification, and local rsync operations that SwiftPM, Flutter, and CocoaPods use. Build scripts can call system utilities on `PATH` for additional options.
 

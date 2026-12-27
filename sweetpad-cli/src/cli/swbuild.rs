@@ -133,7 +133,10 @@ pub fn run(plan: &BuildPlan<'_>, out: &Output) -> Result<Option<buildlog::BuildS
     scheme_actions::build(actions.as_ref(), false, plan, &invocation, out)?;
     invocation.write_inputs(plan, out)?;
     let start = Instant::now();
-    let (program, arguments) = darwin_shell_command(&invocation.program, &invocation.args)?;
+    let (program, arguments) =
+        build_shell_command(&invocation.program, &invocation.args, |warning| {
+            out.warn(warning);
+        })?;
     let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let mut parser = MessageParser::for_build(&invocation);
     let mut diagnostics = Vec::new();
@@ -365,49 +368,130 @@ pub(crate) fn darwin_shell_command(
     program: &Path,
     arguments: &[String],
 ) -> Result<(String, Vec<String>), CliError> {
-    use std::os::unix::fs::MetadataExt as _;
-    let program = program.to_string_lossy().into_owned();
-    if !cfg!(target_os = "linux") {
-        return Ok((program, arguments.to_vec()));
+    Ok(BashShell::for_host()?.map_or_else(
+        || (program.to_string_lossy().into_owned(), arguments.to_vec()),
+        |shell| shell.command(program, arguments),
+    ))
+}
+
+/// [`darwin_shell_command`] for a build, which goes on with the machine's own
+/// `/bin/sh` after a warning where `bwrap` can't run: many containers and
+/// some distributions refuse it the user namespace it needs.
+fn build_shell_command(
+    program: &Path,
+    arguments: &[String],
+    warn: impl FnOnce(&str),
+) -> Result<(String, Vec<String>), CliError> {
+    Ok(BashShell::for_host()?.map_or_else(
+        || (program.to_string_lossy().into_owned(), arguments.to_vec()),
+        |shell| shell.command_or_bare(program, arguments, warn),
+    ))
+}
+
+/// Maps `/bin/sh` to Bash for one command, on Linux where it is another
+/// shell. The command still sees the whole machine: this isn't a sandbox.
+struct BashShell {
+    bwrap: PathBuf,
+    bash: PathBuf,
+    shell: PathBuf,
+}
+
+impl BashShell {
+    /// None where `/bin/sh` takes Bash syntax already.
+    fn for_host() -> Result<Option<Self>, CliError> {
+        if !cfg!(target_os = "linux") {
+            return Ok(None);
+        }
+        Self::find(Path::new("/bin/sh"), Path::new("/bin/bash"), || {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| sweetpad_lib::xcode::packaged_helper_beside(&exe, "bwrap"))
+                .or_else(|| super::linux_setup::on_path("bwrap"))
+        })
     }
-    let shell = std::fs::canonicalize("/bin/sh").map_err(|e| CliError::new(e.to_string()))?;
-    let bash = std::fs::canonicalize("/bin/bash").map_err(|e| CliError::new(e.to_string()))?;
-    let identity = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
-    if shell == bash || identity(&shell).is_ok_and(|id| identity(&bash).ok() == Some(id)) {
-        return Ok((program, arguments.to_vec()));
+
+    fn find(
+        shell: &Path,
+        bash: &Path,
+        bwrap: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<Option<Self>, CliError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let shell = std::fs::canonicalize(shell).map_err(|e| CliError::new(e.to_string()))?;
+        let bash = std::fs::canonicalize(bash).map_err(|e| CliError::new(e.to_string()))?;
+        let identity = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        if shell == bash || identity(&shell).is_ok_and(|id| identity(&bash).ok() == Some(id)) {
+            return Ok(None);
+        }
+        let Some(bwrap) = bwrap() else {
+            return Err(
+                CliError::new("building Xcode scripts on Linux needs 'bubblewrap' and Bash")
+                    .kind(ErrorKind::ToolMissing)
+                    .tip(Some(
+                        "install the SweetPad Linux package with its libexec/sweetpad/bwrap helper, or install bubblewrap"
+                            .to_string(),
+                    )),
+            );
+        };
+        Ok(Some(Self { bwrap, bash, shell }))
     }
-    let wrapper = std::env::current_exe()
-        .ok()
-        .and_then(|exe| sweetpad_lib::xcode::packaged_helper_beside(&exe, "bwrap"))
-        .or_else(|| super::linux_setup::on_path("bwrap"));
-    let Some(wrapper) = wrapper else {
-        return Err(
-            CliError::new("building Xcode scripts on Linux needs 'bubblewrap' and Bash")
-                .kind(ErrorKind::ToolMissing)
-                .tip(Some(
-                    "install the SweetPad Linux package with its libexec/sweetpad/bwrap helper, or install bubblewrap"
-                        .to_string(),
-                )),
-        );
-    };
-    let mut args = vec![
-        "--die-with-parent".into(),
-        "--bind".into(),
-        "/".into(),
-        "/".into(),
-        "--dev-bind".into(),
-        "/dev".into(),
-        "/dev".into(),
-        "--proc".into(),
-        "/proc".into(),
-        "--ro-bind".into(),
-        bash.display().to_string(),
-        shell.display().to_string(),
-        "--".into(),
-        program,
-    ];
-    args.extend(arguments.iter().cloned());
-    Ok((wrapper.display().to_string(), args))
+
+    fn command(&self, program: &Path, arguments: &[String]) -> (String, Vec<String>) {
+        let mut args = vec![
+            "--die-with-parent".into(),
+            "--bind".into(),
+            "/".into(),
+            "/".into(),
+            "--dev-bind".into(),
+            "/dev".into(),
+            "/dev".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--ro-bind".into(),
+            self.bash.display().to_string(),
+            self.shell.display().to_string(),
+            "--".into(),
+            program.to_string_lossy().into_owned(),
+        ];
+        args.extend(arguments.iter().cloned());
+        (self.bwrap.display().to_string(), args)
+    }
+
+    /// [`Self::command`], or the bare command after a warning when `bwrap`
+    /// can't run here.
+    fn command_or_bare(
+        &self,
+        program: &Path,
+        arguments: &[String],
+        warn: impl FnOnce(&str),
+    ) -> (String, Vec<String>) {
+        let Err(reason) = self.probe() else {
+            return self.command(program, arguments);
+        };
+        warn(&format!(
+            "couldn't run bwrap to make /bin/sh Bash, so scripts in this build run in {}, where Bash syntax can fail or be misread; allow unprivileged user namespaces, or run 'ln -sf bash /bin/sh' in a container image. {reason}",
+            self.shell.display()
+        ));
+        (program.to_string_lossy().into_owned(), arguments.to_vec())
+    }
+
+    /// Runs a command that does nothing the way [`Self::command`] runs a
+    /// build, and says why when that fails.
+    fn probe(&self) -> Result<(), String> {
+        let (program, args) = self.command(&self.shell, &["-c".into(), ":".into()]);
+        let output = Command::new(&program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("{program}: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(match stderr.trim() {
+            "" => format!("{program}: {}", output.status),
+            said => said.to_string(),
+        })
+    }
 }
 
 /// Everything a `swbuild build` needs: the command, its environment, and the
@@ -3822,6 +3906,99 @@ mod tests {
         left.sort();
         assert_eq!(left, ["current", "recent"]);
         assert!(!legacy.exists());
+    }
+
+    /// A `BashShell` for a machine whose `/bin/sh` isn't Bash, with `script`
+    /// as its `bwrap`.
+    #[cfg(target_os = "linux")]
+    fn bash_shell(dir: &Path, script: &str) -> BashShell {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = dir.canonicalize().unwrap();
+        for (name, contents) in [("dash", ""), ("bash", ""), ("bwrap", script)] {
+            std::fs::write(dir.join(name), contents).unwrap();
+        }
+        let bwrap = dir.join("bwrap");
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        BashShell::find(&dir.join("dash"), &dir.join("bash"), || Some(bwrap))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_shell_that_is_bash_needs_no_bwrap() {
+        let dir = crate::cli::testdir::TempDir::new("sweetpad-swbuild-bash-sh");
+        let bash = dir.join("bash");
+        std::fs::write(&bash, "").unwrap();
+        std::os::unix::fs::symlink("bash", dir.join("linked")).unwrap();
+        std::fs::hard_link(&bash, dir.join("copied")).unwrap();
+        for shell in ["linked", "copied"] {
+            let found = BashShell::find(&dir.join(shell), &bash, || panic!("looked for bwrap"));
+            assert!(found.unwrap().is_none(), "{shell}");
+        }
+        std::fs::write(dir.join("dash"), "").unwrap();
+        let missing = BashShell::find(&dir.join("dash"), &bash, || None);
+        assert_eq!(
+            missing.err().map(|e| e.error_kind()),
+            Some(ErrorKind::ToolMissing)
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_build_runs_through_a_bwrap_that_works() {
+        let dir = crate::cli::testdir::TempDir::new("sweetpad-swbuild-bwrap");
+        let shell = bash_shell(&dir, "#!/bin/sh\necho \"$@\" > \"$0.args\"\n");
+        let (bwrap, bash, dash) = (
+            shell.bwrap.display().to_string(),
+            shell.bash.display().to_string(),
+            shell.shell.display().to_string(),
+        );
+        let wrapper = format!(
+            "--die-with-parent --bind / / --dev-bind /dev /dev --proc /proc --ro-bind {bash} {dash} --"
+        );
+        let (program, args) =
+            shell.command_or_bare(Path::new("/opt/swbuild"), &["build".into()], |warning| {
+                panic!("{warning}")
+            });
+        assert_eq!(program, bwrap);
+        assert_eq!(args.join(" "), format!("{wrapper} /opt/swbuild build"));
+        // The probe asks for the same mounts as the build.
+        let probed = std::fs::read_to_string(format!("{bwrap}.args")).unwrap();
+        assert_eq!(probed.trim_end(), format!("{wrapper} {dash} -c :"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_build_runs_bare_with_a_warning_when_bwrap_cannot() {
+        let dir = crate::cli::testdir::TempDir::new("sweetpad-swbuild-no-bwrap");
+        for (script, reason) in [
+            (
+                "#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n",
+                ". bwrap: No permissions to create new namespace",
+            ),
+            ("#!/bin/sh\nexit 1\n", "bwrap: exit status: 1"),
+            (
+                "#!/no/such/interpreter\n",
+                "bwrap: No such file or directory",
+            ),
+        ] {
+            let shell = bash_shell(&dir, script);
+            let mut warnings = Vec::new();
+            let command =
+                shell.command_or_bare(Path::new("/opt/swbuild"), &["build".into()], |warning| {
+                    warnings.push(warning.to_string());
+                });
+            assert_eq!(command, ("/opt/swbuild".into(), vec!["build".into()]));
+            let [warning] = warnings.as_slice() else {
+                panic!("{warnings:?}");
+            };
+            assert!(warning.contains(reason), "{warning}");
+            assert!(
+                warning.contains(&shell.shell.display().to_string()),
+                "{warning}"
+            );
+        }
     }
 
     #[test]
